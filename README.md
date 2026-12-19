@@ -9,7 +9,7 @@
 
 Aplicação para baixar músicas e vídeos do YouTube em MP3 ou MP4. Disponível como **app desktop** (Windows) e **site web** (GitHub Pages + API na VPS).
 
-![YouTube Downloader](https://i.ibb.co/pjtCQKtP/youtubedownloader.png)
+![YouTube Downloader](https://i.ibb.co/rfMty4bh/123.jpg)
 
 ## Estrutura do projeto
 
