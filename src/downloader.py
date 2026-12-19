@@ -8,6 +8,39 @@ from typing import Callable, Optional
 from yt_dlp import YoutubeDL
 
 ProgressCallback = Callable[[float, str], None]
+ItemCallback = Callable[[str, dict], None]
+
+
+def detect_js_runtimes() -> dict:
+    runtimes = {}
+    for name in ("node", "deno", "bun"):
+        path = shutil.which(name)
+        if path:
+            runtimes[name] = {"path": path}
+    if "node" not in runtimes:
+        node_guess = r"C:\Program Files\nodejs\node.exe"
+        if os.path.isfile(node_guess):
+            runtimes["node"] = {"path": node_guess}
+    return runtimes
+
+
+class _YtdlpLogger:
+    def __init__(self):
+        self.errors: list[str] = []
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        text = str(msg).strip()
+        if text:
+            self.errors.append(text)
 
 
 def resolve_ffmpeg_path() -> Optional[str]:
@@ -36,12 +69,61 @@ def _ffmpeg_binary(ffmpeg_path: Optional[str]) -> str:
     )
 
 
+def normalize_ffmpeg_dir(folder: Optional[str]) -> Optional[str]:
+    if not folder:
+        return None
+    name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    candidates = [
+        folder,
+        os.path.join(folder, "bin"),
+        os.path.join(folder, "ffmpeg", "bin"),
+    ]
+    for path in candidates:
+        if os.path.isfile(os.path.join(path, name)):
+            return path
+    return None
+
+
 class Downloader:
-    def __init__(self, link: str, destination: str = ".", formatar_nomes: bool = False):
+    def __init__(
+        self,
+        link: str,
+        destination: str = ".",
+        formatar_nomes: bool = False,
+        ffmpeg_path: Optional[str] = None,
+    ):
         self.link = link
         self.destination = destination
         self.formatar_nomes = formatar_nomes
-        self.ffmpeg_path = resolve_ffmpeg_path()
+        self.ffmpeg_path = normalize_ffmpeg_dir(ffmpeg_path) or resolve_ffmpeg_path()
+
+    def list_items(self) -> list[dict]:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "skip_download": True,
+        }
+        js_runtimes = detect_js_runtimes()
+        if js_runtimes:
+            opts["js_runtimes"] = js_runtimes
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(self.link, download=False)
+        items = []
+        if isinstance(info, dict) and info.get("entries"):
+            for idx, entry in enumerate(info.get("entries") or [], start=1):
+                if not entry:
+                    continue
+                items.append({
+                    "id": str(entry.get("id") or entry.get("url") or idx),
+                    "title": entry.get("title") or f"Vídeo {idx}",
+                })
+        elif isinstance(info, dict):
+            items.append({
+                "id": str(info.get("id") or "video"),
+                "title": info.get("title") or "Vídeo",
+            })
+        return items
 
     def get_info(self) -> dict:
         with YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
@@ -71,44 +153,100 @@ class Downloader:
             "entry_count": 1,
         }
 
-    def download_mp4(self, on_progress: Optional[ProgressCallback] = None) -> list[str]:
-        return self._download("mp4", on_progress)
+    def download_mp4(
+        self,
+        on_progress: Optional[ProgressCallback] = None,
+        on_item: Optional[ItemCallback] = None,
+    ) -> list[str]:
+        return self._download("mp4", on_progress, on_item)
 
-    def download_mp3(self, on_progress: Optional[ProgressCallback] = None) -> list[str]:
-        return self._download("mp3", on_progress)
+    def download_mp3(
+        self,
+        on_progress: Optional[ProgressCallback] = None,
+        on_item: Optional[ItemCallback] = None,
+    ) -> list[str]:
+        return self._download("mp3", on_progress, on_item)
 
-    def _download(self, fmt: str, on_progress: Optional[ProgressCallback] = None) -> list[str]:
+    def _download(
+        self,
+        fmt: str,
+        on_progress: Optional[ProgressCallback] = None,
+        on_item: Optional[ItemCallback] = None,
+    ) -> list[str]:
         os.makedirs(self.destination, exist_ok=True)
         files: list[str] = []
 
+        if fmt in ("mp3", "mp4") and not self.ffmpeg_path:
+            raise FileNotFoundError(
+                "FFmpeg não encontrado. Baixe o FFmpeg Essentials e selecione a pasta bin no app."
+            )
+
+        def _payload(d, extra=None):
+            info = d.get("info_dict") or {}
+            data = {
+                "id": str(info.get("id") or info.get("display_id") or ""),
+                "title": info.get("title") or os.path.basename(d.get("filename") or "Download"),
+            }
+            if extra:
+                data.update(extra)
+            return data
+
         def progress_hook(d):
-            if not on_progress:
-                return
+            info = d.get("info_dict") or {}
+            title = info.get("title") or os.path.basename(d.get("filename") or "Download")
+            vid = str(info.get("id") or info.get("display_id") or "")
             if d["status"] == "downloading":
                 downloaded = d.get("downloaded_bytes", 0)
                 total = d.get("total_bytes") or d.get("total_bytes_estimate")
                 progress = downloaded / total if total else 0
-                on_progress(progress, f"Baixando... {int(progress * 100)}%")
+                message = f"Baixando... {int(progress * 100)}%"
+                if on_progress:
+                    on_progress(progress, message)
+                if on_item:
+                    on_item("progress", {"id": vid, "title": title, "progress": progress, "message": message})
             elif d["status"] == "finished":
-                on_progress(1.0, "Download concluído, processando...")
+                if on_progress:
+                    on_progress(1.0, "Processando...")
+                if on_item:
+                    on_item("progress", {"id": vid, "title": title, "progress": 1.0, "message": "Processando..."})
+            elif d["status"] == "error":
+                if on_item:
+                    on_item("error", {"id": vid, "title": title, "error": "Falha no download"})
+
+        logger = _YtdlpLogger()
+        js_runtimes = detect_js_runtimes()
+        if not js_runtimes:
+            raise FileNotFoundError(
+                "O YouTube exige Node.js ou Deno para baixar. Instale o Node.js (https://nodejs.org) e tente de novo."
+            )
+
+        ydl_opts = {
+            "outtmpl": os.path.join(self.destination, "%(title)s.%(ext)s"),
+            "progress_hooks": [progress_hook],
+            "windowsfilenames": True,
+            "noprogress": True,
+            "ignoreerrors": "list=" in self.link.lower(),
+            "noplaylist": False,
+            "js_runtimes": js_runtimes,
+            "logger": logger,
+            "retries": 5,
+            "fragment_retries": 5,
+        }
 
         if fmt == "mp4":
-            ydl_opts = {
-                "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]",
-                "outtmpl": os.path.join(self.destination, "%(title)s.%(ext)s"),
-                "progress_hooks": [progress_hook],
-            }
+            ydl_opts.update({
+                "format": "bv*+ba/b",
+                "merge_output_format": "mp4",
+            })
         else:
-            ydl_opts = {
+            ydl_opts.update({
                 "format": "bestaudio/best",
-                "outtmpl": os.path.join(self.destination, "%(title)s.%(ext)s"),
                 "postprocessors": [{
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "mp3",
                     "preferredquality": "192",
                 }],
-                "progress_hooks": [progress_hook],
-            }
+            })
 
         if self.ffmpeg_path:
             ydl_opts["ffmpeg_location"] = self.ffmpeg_path
@@ -117,34 +255,48 @@ class Downloader:
             info_dict = ydl.extract_info(self.link, download=True)
 
             if isinstance(info_dict, dict) and "entries" in info_dict:
-                total_videos = len(info_dict["entries"])
-                for idx, entry in enumerate(info_dict["entries"], start=1):
+                entries = [e for e in info_dict.get("entries") or [] if e]
+                total_videos = len(entries)
+                for idx, entry in enumerate(entries, start=1):
                     try:
                         final_file = self._process_entry(ydl, entry, fmt, on_progress, idx, total_videos)
                         if final_file:
                             files.append(final_file)
+                            if on_item:
+                                on_item("done", {
+                                    "id": str(entry.get("id") or ""),
+                                    "title": entry.get("title") or os.path.basename(final_file),
+                                    "path": final_file,
+                                })
                     except ValueError as ve:
                         print(f"Erro: {ve} - Ignorando entrada.")
+                        if on_item and entry:
+                            on_item("error", {"id": str(entry.get("id") or ""), "title": entry.get("title") or "Vídeo", "error": str(ve)})
                     except Exception as e:
                         print(f"Erro ao processar vídeo da playlist: {e}")
+                        if on_item and entry:
+                            on_item("error", {"id": str(entry.get("id") or ""), "title": entry.get("title") or "Vídeo", "error": str(e)})
             else:
                 self._validate_video(info_dict)
                 final_file = self._process_single(ydl, info_dict, fmt, on_progress)
                 files.append(final_file)
+                if on_item:
+                    on_item("done", {
+                        "id": str(info_dict.get("id") or ""),
+                        "title": info_dict.get("title") or os.path.basename(final_file),
+                        "path": final_file,
+                    })
 
         if not files:
-            raise FileNotFoundError("Nenhum arquivo foi gerado.")
+            extra = " ".join(logger.errors[-3:]) if logger.errors else ""
+            raise FileNotFoundError(
+                extra or "Nenhum arquivo foi gerado. Confira o FFmpeg, o Node.js e o link."
+            )
 
         return files
 
     def _validate_video(self, info_dict: dict) -> None:
-        if (
-            info_dict is None
-            or "title" not in info_dict
-            or info_dict.get("is_private")
-            or info_dict.get("was_live")
-            or info_dict.get("uploader") is None
-        ):
+        if info_dict is None or "title" not in info_dict or info_dict.get("is_private"):
             raise ValueError("Vídeo indisponível ou não encontrado.")
 
     def _process_entry(
@@ -162,7 +314,7 @@ class Downloader:
         if on_progress:
             on_progress(idx / total, f"Baixando... [{idx}/{total}]")
 
-        downloaded_file = ydl.prepare_filename(entry)
+        downloaded_file = self._actual_filepath(ydl, entry, fmt)
         return self._finalize_file(downloaded_file, fmt, on_progress)
 
     def _process_single(
@@ -172,8 +324,38 @@ class Downloader:
         fmt: str,
         on_progress: Optional[ProgressCallback],
     ) -> str:
-        downloaded_file = ydl.prepare_filename(info_dict)
+        downloaded_file = self._actual_filepath(ydl, info_dict, fmt)
         return self._finalize_file(downloaded_file, fmt, on_progress)
+
+    def _actual_filepath(self, ydl: YoutubeDL, info: dict, fmt: str) -> str:
+        candidates = []
+        for item in info.get("requested_downloads") or []:
+            for key in ("filepath", "filename"):
+                if item.get(key):
+                    candidates.append(item[key])
+        if info.get("filepath"):
+            candidates.append(info["filepath"])
+        prepared = ydl.prepare_filename(info)
+        candidates.append(prepared)
+        base = os.path.splitext(prepared)[0]
+        if fmt == "mp3":
+            candidates.append(base + ".mp3")
+        else:
+            candidates.extend([base + ".mp4", base + ".mkv", base + ".webm", base + ".m4a"])
+
+        unique = []
+        for path in candidates:
+            if path and path not in unique:
+                unique.append(path)
+
+        for path in unique:
+            if os.path.exists(path):
+                return path
+            if fmt == "mp3":
+                mp3_path = os.path.splitext(path)[0] + ".mp3"
+                if os.path.exists(mp3_path):
+                    return mp3_path
+        return unique[0] if unique else prepared
 
     def _finalize_file(
         self,
@@ -181,12 +363,15 @@ class Downloader:
         fmt: str,
         on_progress: Optional[ProgressCallback],
     ) -> str:
-        if fmt == "mp4" and downloaded_file.endswith(".webm"):
-            self.convert_to_mp4(downloaded_file, on_progress)
-            os.remove(downloaded_file)
-            final_file = downloaded_file.replace(".webm", ".mp4")
+        if fmt == "mp4" and downloaded_file.endswith((".webm", ".mkv", ".m4a")):
+            if downloaded_file.endswith(".webm"):
+                self.convert_to_mp4(downloaded_file, on_progress)
+                os.remove(downloaded_file)
+                final_file = downloaded_file.replace(".webm", ".mp4")
+            else:
+                final_file = downloaded_file
         elif fmt == "mp3":
-            final_file = downloaded_file.replace(".webm", ".mp3")
+            final_file = os.path.splitext(downloaded_file)[0] + ".mp3"
         else:
             final_file = downloaded_file
 
