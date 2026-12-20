@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import zipfile
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -67,6 +68,11 @@ def resolve_ffmpeg_path() -> Optional[str]:
     env_path = os.environ.get("FFMPEG_PATH")
     if env_path:
         return env_path
+    if getattr(sys, "frozen", False):
+        bundled = os.path.join(os.path.dirname(sys.executable), "ffmpeg", "bin")
+        name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+        if os.path.isfile(os.path.join(bundled, name)):
+            return bundled
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg:
         return os.path.dirname(ffmpeg)

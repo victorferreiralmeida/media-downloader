@@ -14,7 +14,7 @@ from io import BytesIO
 from PIL import Image
 from tkinter import filedialog, messagebox
 
-from downloader import Downloader, normalize_ffmpeg_dir
+from downloader import Downloader, normalize_ffmpeg_dir, resolve_ffmpeg_path
 
 INITIAL_HISTORY_LIMIT = 50
 HTTP_USER_AGENT = "Mozilla/5.0"
@@ -647,6 +647,10 @@ class BaixarVideo:
             if resolved:
                 self.ffmpeg_folder = resolved
                 self.ffmpeg_path_label.configure(text=resolved, text_color=COLORS["text"])
+                return
+        auto_ffmpeg = resolve_ffmpeg_path()
+        if auto_ffmpeg:
+            self.ffmpeg_path_label.configure(text=f"Automático: {auto_ffmpeg}", text_color=COLORS["muted"])
 
     def _hide_history_empty(self):
         self.history_empty.pack_forget()
