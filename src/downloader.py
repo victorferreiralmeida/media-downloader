@@ -1,14 +1,34 @@
+from __future__ import annotations
+
 import os
 import re
 import shutil
 import subprocess
 import zipfile
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
-from yt_dlp import YoutubeDL
+if TYPE_CHECKING:
+    from yt_dlp import YoutubeDL
 
 ProgressCallback = Callable[[float, str], None]
 ItemCallback = Callable[[str, dict], None]
+
+
+def _get_youtube_dl():
+    from yt_dlp import YoutubeDL
+    return YoutubeDL
+
+
+def _pick_thumbnail(item: Optional[dict]) -> str:
+    if not item:
+        return ""
+    thumb = item.get("thumbnail")
+    if thumb:
+        return thumb
+    thumbs = item.get("thumbnails") or []
+    if thumbs and isinstance(thumbs[-1], dict):
+        return thumbs[-1].get("url") or ""
+    return ""
 
 
 def detect_js_runtimes() -> dict:
@@ -101,24 +121,36 @@ class Downloader:
         opts = {
             "quiet": True,
             "no_warnings": True,
-            "extract_flat": True,
+            "extract_flat": "in_playlist",
             "skip_download": True,
         }
         js_runtimes = detect_js_runtimes()
         if js_runtimes:
             opts["js_runtimes"] = js_runtimes
+        YoutubeDL = _get_youtube_dl()
         with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(self.link, download=False)
+        if not isinstance(info, dict):
+            return []
         items = []
-        if isinstance(info, dict) and info.get("entries"):
+        is_playlist = (
+            "entries" in info
+            or info.get("_type") in ("playlist", "multi_video")
+        )
+        if is_playlist:
             for idx, entry in enumerate(info.get("entries") or [], start=1):
                 if not entry:
                     continue
+                if entry.get("_type") in ("playlist", "multi_video"):
+                    continue
+                title = (entry.get("title") or "").strip()
+                if title in ("[Deleted video]", "[Private video]"):
+                    continue
                 items.append({
                     "id": str(entry.get("id") or entry.get("url") or idx),
-                    "title": entry.get("title") or f"Vídeo {idx}",
+                    "title": title or f"Vídeo {idx}",
                 })
-        elif isinstance(info, dict):
+        elif info.get("_type") not in ("url", "url_transparent"):
             items.append({
                 "id": str(info.get("id") or "video"),
                 "title": info.get("title") or "Vídeo",
@@ -126,29 +158,39 @@ class Downloader:
         return items
 
     def get_info(self) -> dict:
-        with YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": "in_playlist",
+            "skip_download": True,
+        }
+        js_runtimes = detect_js_runtimes()
+        if js_runtimes:
+            opts["js_runtimes"] = js_runtimes
+        YoutubeDL = _get_youtube_dl()
+        with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(self.link, download=False)
 
         is_playlist = isinstance(info, dict) and "entries" in info
         if is_playlist:
-            entries = [e for e in info.get("entries", []) if e]
+            entries = [e for e in (info.get("entries") or []) if e]
             first = entries[0] if entries else info
             return {
-                "title": info.get("title", "Playlist"),
-                "thumbnail": first.get("thumbnail", "") if first else "",
-                "duration": sum(e.get("duration") or 0 for e in entries),
-                "channel": info.get("uploader", info.get("channel", "Canal não encontrado")),
-                "description": info.get("description", "Descrição não encontrada"),
+                "title": info.get("title") or "Playlist",
+                "thumbnail": _pick_thumbnail(info) or _pick_thumbnail(first),
+                "duration": sum(int(e.get("duration") or 0) for e in entries),
+                "channel": info.get("uploader") or info.get("channel") or "Canal não encontrado",
+                "description": info.get("description") or "Descrição não encontrada",
                 "is_playlist": True,
                 "entry_count": len(entries),
             }
 
         return {
-            "title": info.get("title", "Título não encontrado"),
-            "thumbnail": info.get("thumbnail", ""),
-            "duration": info.get("duration", 0),
-            "channel": info.get("channel", "Canal não encontrado"),
-            "description": info.get("description", "Descrição não encontrada"),
+            "title": info.get("title") or "Título não encontrado",
+            "thumbnail": _pick_thumbnail(info),
+            "duration": int(info.get("duration") or 0),
+            "channel": info.get("channel") or info.get("uploader") or "Canal não encontrado",
+            "description": info.get("description") or "Descrição não encontrada",
             "is_playlist": False,
             "entry_count": 1,
         }
@@ -251,6 +293,7 @@ class Downloader:
         if self.ffmpeg_path:
             ydl_opts["ffmpeg_location"] = self.ffmpeg_path
 
+        YoutubeDL = _get_youtube_dl()
         with YoutubeDL(ydl_opts) as ydl:
             info_dict = ydl.extract_info(self.link, download=True)
 

@@ -1,16 +1,40 @@
+import json
 import os
 import sys
+import tempfile
 import threading
+import time
+import urllib.parse
+import urllib.request
 import webbrowser
 
 import customtkinter as ctk
-import requests
 from customtkinter import CTk, CTkButton, CTkCheckBox, CTkEntry, CTkFont, CTkFrame, CTkImage, CTkLabel, CTkProgressBar, CTkScrollableFrame
 from io import BytesIO
 from PIL import Image
 from tkinter import filedialog, messagebox
 
 from downloader import Downloader, normalize_ffmpeg_dir
+
+INITIAL_HISTORY_LIMIT = 50
+HTTP_USER_AGENT = "Mozilla/5.0"
+
+
+def _fetch_bytes(url: str, timeout: int = 15) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": HTTP_USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _fetch_oembed(url: str, timeout: int = 6) -> dict | None:
+    if "list=" in url.lower():
+        return None
+    endpoint = f"https://www.youtube.com/oembed?url={urllib.parse.quote(url, safe='')}&format=json"
+    try:
+        data = json.loads(_fetch_bytes(endpoint, timeout=timeout).decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
 
 
 COLORS = {
@@ -52,11 +76,83 @@ def resource_path(relative_path):
     return os.path.join(base_path, relative_path)
 
 
+def get_app_data_dir() -> str:
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        path = os.path.join(base, "MediaDownloader")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+        path = os.path.join(base, "media-downloader")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _read_json(path: str, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return default
+
+
+def _write_json_atomic(path: str, data) -> None:
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def load_settings() -> dict:
+    data = _read_json(os.path.join(get_app_data_dir(), "settings.json"), {})
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(settings: dict) -> None:
+    try:
+        _write_json_atomic(os.path.join(get_app_data_dir(), "settings.json"), settings)
+    except OSError:
+        pass
+
+
+def load_history() -> list[dict]:
+    data = _read_json(os.path.join(get_app_data_dir(), "history.json"), [])
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict)]
+
+
+def save_history(items: list[dict]) -> None:
+    try:
+        _write_json_atomic(os.path.join(get_app_data_dir(), "history.json"), items)
+    except OSError:
+        pass
+
+
 class HistoryRow:
-    def __init__(self, parent, item_id: str, title: str, font_small):
+    def __init__(
+        self,
+        parent,
+        item_id: str,
+        title: str,
+        font_small,
+        initial_state: str = "queued",
+        initial_message: str = "",
+    ):
         self.item_id = item_id
-        self.title_key = (title or "").strip().lower()
-        self.state = "queued"
+        self.display_title = title or "Vídeo"
+        self.title_key = self.display_title.strip().lower()
+        self.state = initial_state
+        self.status_text = initial_message or "Na fila"
+        self._persisted = initial_state in ("done", "error")
         self.frame = CTkFrame(
             parent,
             fg_color=COLORS["input"],
@@ -67,7 +163,7 @@ class HistoryRow:
         self.frame.pack(fill="x", padx=6, pady=(0, 8))
         self.title_label = CTkLabel(
             self.frame,
-            text=title or "Vídeo",
+            text=self.display_title,
             font=font_small,
             text_color=COLORS["text"],
             wraplength=240,
@@ -82,39 +178,56 @@ class HistoryRow:
             text_color=COLORS["muted"],
             anchor="w",
         )
-        self.status.pack(fill="x", padx=10)
-        self.bar = CTkProgressBar(
-            self.frame,
-            height=8,
-            corner_radius=8,
-            progress_color=COLORS["accent"],
-            fg_color=COLORS["surface2"],
-        )
-        self.bar.pack(fill="x", padx=10, pady=(6, 10))
-        self.bar.set(0)
-        self._bar_visible = True
+        self.status.pack(fill="x", padx=10, pady=(0, 8 if initial_state in ("done", "error") else 0))
+        self.bar = None
+        self._bar_visible = False
+
+        if initial_state == "done":
+            self.set_done()
+        elif initial_state == "error":
+            self.set_error(initial_message or "Erro")
+        else:
+            self._ensure_bar()
+            self.bar.set(0)
+
+    def _ensure_bar(self):
+        if self.bar is None:
+            self.bar = CTkProgressBar(
+                self.frame,
+                height=8,
+                corner_radius=8,
+                progress_color=COLORS["accent"],
+                fg_color=COLORS["surface2"],
+            )
+        if not self._bar_visible:
+            self.status.pack_configure(pady=(0, 0))
+            self.bar.pack(fill="x", padx=10, pady=(6, 10))
+            self._bar_visible = True
+
+    def _hide_bar(self):
+        if self.bar is not None and self._bar_visible:
+            self.bar.pack_forget()
+            self._bar_visible = False
+        self.status.pack_configure(pady=(0, 8))
 
     def set_progress(self, progress: float, message: str):
         self.state = "downloading"
-        if not self._bar_visible:
-            self.bar.pack(fill="x", padx=10, pady=(6, 10))
-            self._bar_visible = True
+        self.status_text = message or "Baixando..."
+        self._ensure_bar()
         self.bar.set(min(max(progress, 0), 1))
-        self.status.configure(text=message or "Baixando...", text_color=COLORS["text"])
+        self.status.configure(text=self.status_text, text_color=COLORS["text"])
 
     def set_done(self):
         self.state = "done"
-        if self._bar_visible:
-            self.bar.pack_forget()
-            self._bar_visible = False
-        self.status.configure(text="Concluído", text_color=COLORS["success"])
+        self.status_text = "Concluído"
+        self._hide_bar()
+        self.status.configure(text=self.status_text, text_color=COLORS["success"])
 
     def set_error(self, message: str = "Erro"):
         self.state = "error"
-        if self._bar_visible:
-            self.bar.pack_forget()
-            self._bar_visible = False
-        self.status.configure(text=(message or "Erro")[:90], text_color=COLORS["accent"])
+        self.status_text = (message or "Erro")[:90]
+        self._hide_bar()
+        self.status.configure(text=self.status_text, text_color=COLORS["accent"])
 
 
 class BaixarVideo:
@@ -131,9 +244,16 @@ class BaixarVideo:
         self._busy = False
         self._info_job = 0
         self._last_info_link = ""
+        self._pending_link = ""
+        self._paste_deadline = 0.0
         self._active_hint = None
-        self._history_by_id: dict[str, HistoryRow] = {}
-        self._history_by_title: dict[str, HistoryRow] = {}
+        self._active_by_id: dict[str, HistoryRow] = {}
+        self._active_by_title: dict[str, HistoryRow] = {}
+        self._active_rows: list[HistoryRow] = []
+        self._history_rows: list[HistoryRow] = []
+        self._history_records: list[dict] = []
+        self._history_loaded_count = 0
+        self._load_more_button = None
         self.hint_default = "Toque no ícone i ao lado de cada opção para ler a explicação aqui."
 
         icon_path = resource_path(os.path.join("images", "icon.ico"))
@@ -153,6 +273,8 @@ class BaixarVideo:
         self.root.grid_propagate(False)
 
         self._build_body()
+        self._restore_settings()
+        self._restore_history()
         self.root.update_idletasks()
         self.root.geometry("1260x600")
 
@@ -285,8 +407,8 @@ class BaixarVideo:
             font=self.font_body,
         )
         self.link_entry.grid(row=1, column=0, sticky="ew", pady=(s(6), s(12)))
-        self.link_entry.bind("<KeyRelease>", self._on_link_change)
-        self.link_entry.bind("<<Paste>>", self._on_link_change)
+        self.link_entry.bind("<KeyRelease>", lambda e: self._on_link_change(delay=450))
+        self.link_entry.bind("<<Paste>>", lambda e: self._on_link_change(delay=50, from_paste=True))
 
         self._section_label(content, "Formato").grid(row=2, column=0, sticky="w")
 
@@ -396,12 +518,6 @@ class BaixarVideo:
         )
         self.thumbnail_label.pack(fill="both", expand=True)
 
-        image_path = resource_path(os.path.join("images", "infoimg.png"))
-        if os.path.isfile(image_path):
-            self.default_image = CTkImage(light_image=Image.open(image_path), size=self._thumb_size)
-        else:
-            self.default_image = None
-
         thumb_box = CTkFrame(
             self.info_frame,
             fg_color=COLORS["input"],
@@ -416,8 +532,7 @@ class BaixarVideo:
 
         self.thumbnail_image = CTkLabel(
             thumb_box,
-            image=self.default_image,
-            text="" if self.default_image else "Cole um link para ver a prévia",
+            text="Cole um link para ver a prévia",
             text_color=COLORS["dim"],
             font=self.font_small,
         )
@@ -447,6 +562,19 @@ class BaixarVideo:
         history_head = CTkFrame(self.history_frame, fg_color="transparent")
         history_head.grid(row=0, column=0, sticky="ew", padx=12, pady=(16, 8))
         self._section_label(history_head, "Histórico de download").pack(side="left")
+        self.clear_history_button = CTkButton(
+            history_head,
+            text="Apagar histórico",
+            command=self.clear_history,
+            width=s(128),
+            height=s(28),
+            corner_radius=s(8),
+            fg_color=COLORS["surface2"],
+            hover_color=COLORS["accent_hover"],
+            text_color=COLORS["muted"],
+            font=self.font_small,
+        )
+        self.clear_history_button.pack(side="right")
 
         self.history_scroll = CTkScrollableFrame(
             self.history_frame,
@@ -500,14 +628,162 @@ class BaixarVideo:
         else:
             print("Formatação de nomes desativada.")
 
+    def _save_settings(self):
+        save_settings({
+            "destination": self.destination if self.destination != "." else "",
+            "ffmpeg_folder": self.ffmpeg_folder or "",
+        })
+
+    def _restore_settings(self):
+        settings = load_settings()
+        saved_dest = settings.get("destination") or ""
+        if saved_dest and os.path.isdir(saved_dest):
+            self.destination = saved_dest
+            self.dest_path.configure(text=self.destination, text_color=COLORS["text"])
+
+        saved_ffmpeg = settings.get("ffmpeg_folder") or ""
+        if saved_ffmpeg:
+            resolved = normalize_ffmpeg_dir(saved_ffmpeg)
+            if resolved:
+                self.ffmpeg_folder = resolved
+                self.ffmpeg_path_label.configure(text=resolved, text_color=COLORS["text"])
+
+    def _hide_history_empty(self):
+        self.history_empty.pack_forget()
+
+    def _show_history_empty(self):
+        self.history_empty.pack(fill="x", padx=6, pady=8)
+
+    def _restore_history(self):
+        records = load_history()
+        valid = [r for r in records if r.get("status") in ("done", "error")]
+        if not valid:
+            return
+        self._history_records = valid
+        self._hide_history_empty()
+        start = max(0, len(valid) - INITIAL_HISTORY_LIMIT)
+        self._history_loaded_count = len(valid) - start
+        if start > 0:
+            self._update_load_more_button(start)
+        for record in valid[start:]:
+            row = HistoryRow(
+                self.history_scroll,
+                str(record.get("id") or ""),
+                record.get("title") or "Download",
+                self.font_small,
+                initial_state=record["status"],
+                initial_message=record.get("message") or "",
+            )
+            self._history_rows.append(row)
+        self._scroll_history_to_bottom()
+
+    def _update_load_more_button(self, remaining: int):
+        if remaining <= 0:
+            if self._load_more_button is not None:
+                self._load_more_button.destroy()
+                self._load_more_button = None
+            return
+        text = f"Mostrar mais antigos ({remaining})"
+        if self._load_more_button is None:
+            self._load_more_button = CTkButton(
+                self.history_scroll,
+                text=text,
+                command=self._load_older_history,
+                height=s(30),
+                corner_radius=s(8),
+                fg_color=COLORS["surface2"],
+                hover_color=COLORS["border_hover"],
+                text_color=COLORS["muted"],
+                font=self.font_small,
+            )
+            anchor = self._history_rows[0].frame if self._history_rows else None
+            if anchor is not None:
+                self._load_more_button.pack(fill="x", padx=6, pady=(0, 8), before=anchor)
+            else:
+                self._load_more_button.pack(fill="x", padx=6, pady=(0, 8))
+        else:
+            self._load_more_button.configure(text=text)
+
+    def _load_older_history(self):
+        total = len(self._history_records)
+        already = self._history_loaded_count
+        end = total - already
+        if end <= 0:
+            self._update_load_more_button(0)
+            return
+        start = max(0, end - INITIAL_HISTORY_LIMIT)
+        chunk = self._history_records[start:end]
+        anchor = self._history_rows[0].frame if self._history_rows else None
+        new_rows = []
+        for record in chunk:
+            row = HistoryRow(
+                self.history_scroll,
+                str(record.get("id") or ""),
+                record.get("title") or "Download",
+                self.font_small,
+                initial_state=record["status"],
+                initial_message=record.get("message") or "",
+            )
+            if anchor is not None:
+                row.frame.pack_configure(before=anchor)
+            new_rows.append(row)
+        self._history_rows = new_rows + self._history_rows
+        self._history_loaded_count += len(chunk)
+        self._update_load_more_button(start)
+
+    def clear_history(self):
+        if self._busy:
+            return
+        if not self._history_rows and not self._history_records:
+            return
+        if not messagebox.askyesno("Apagar histórico", "Deseja apagar todo o histórico de downloads?"):
+            return
+        if self._load_more_button is not None:
+            self._load_more_button.destroy()
+            self._load_more_button = None
+        for row in self._history_rows:
+            row.frame.destroy()
+        self._history_rows.clear()
+        self._history_records.clear()
+        self._history_loaded_count = 0
+        self._active_rows.clear()
+        self._active_by_id.clear()
+        self._active_by_title.clear()
+        save_history([])
+        self._show_history_empty()
+
+    def _persist_row(self, row: HistoryRow):
+        if row._persisted or row.state not in ("done", "error"):
+            return
+        row._persisted = True
+        self._history_records.append({
+            "id": row.item_id,
+            "title": row.display_title,
+            "status": row.state,
+            "message": row.status_text,
+        })
+        self._history_loaded_count += 1
+        save_history(self._history_records)
+
+    def _scroll_history_to_bottom(self):
+        try:
+            self.history_scroll._parent_canvas.yview_moveto(1.0)
+        except Exception:
+            pass
+
     def select_destination(self):
-        folder_selected = filedialog.askdirectory()
+        folder_selected = filedialog.askdirectory(
+            initialdir=self.destination if os.path.isdir(self.destination) else None
+        )
         if folder_selected:
             self.destination = folder_selected
             self.dest_path.configure(text=self.destination, text_color=COLORS["text"])
+            self._save_settings()
 
     def select_ffmpeg(self):
-        folder_selected = filedialog.askdirectory()
+        folder_selected = filedialog.askdirectory(
+            initialdir=self.ffmpeg_folder if self.ffmpeg_folder and os.path.isdir(self.ffmpeg_folder) else None
+        )
         if not folder_selected:
             return
         resolved = normalize_ffmpeg_dir(folder_selected)
@@ -519,6 +795,7 @@ class BaixarVideo:
             return
         self.ffmpeg_folder = resolved
         self.ffmpeg_path_label.configure(text=resolved, text_color=COLORS["text"])
+        self._save_settings()
 
     def _set_busy(self, busy: bool):
         self._busy = busy
@@ -530,62 +807,72 @@ class BaixarVideo:
             self.ffmpeg_button,
             self.checkbox,
             self.link_entry,
+            self.clear_history_button,
         ):
             widget.configure(state=state)
 
     def _queue_history(self, items: list[dict], fmt: str):
-        if self.history_empty.winfo_ismapped():
-            self.history_empty.pack_forget()
+        if not items:
+            return
+        self._hide_history_empty()
         for item in items:
             item_id = str(item.get("id") or "")
             title = item.get("title") or "Vídeo"
             row = HistoryRow(self.history_scroll, item_id, f"{title}  ·  {fmt.upper()}", self.font_small)
+            self._history_rows.append(row)
+            self._active_rows.append(row)
             if item_id:
-                self._history_by_id[item_id] = row
-            self._history_by_title[title.strip().lower()] = row
-        try:
-            self.history_scroll._parent_canvas.yview_moveto(1.0)
-        except Exception:
-            pass
+                self._active_by_id[item_id] = row
+            self._active_by_title[title.strip().lower()] = row
+        self._scroll_history_to_bottom()
 
     def _resolve_row(self, payload: dict) -> HistoryRow | None:
         item_id = str(payload.get("id") or "")
         title = (payload.get("title") or "").strip().lower()
-        if item_id and item_id in self._history_by_id:
-            return self._history_by_id[item_id]
-        if title and title in self._history_by_title:
-            return self._history_by_title[title]
-        for key, row in self._history_by_title.items():
+        if item_id and item_id in self._active_by_id:
+            return self._active_by_id[item_id]
+        if title and title in self._active_by_title:
+            candidate = self._active_by_title[title]
+            if not (item_id and candidate.item_id and candidate.item_id != item_id):
+                return candidate
+        for key, row in self._active_by_title.items():
             if title and (title in key or key in title):
-                return row
+                if not (item_id and row.item_id and row.item_id != item_id):
+                    return row
         return None
 
-    def _history_event(self, event: str, payload: dict):
+    def _history_event(self, event: str, payload: dict, fmt: str = ""):
         row = self._resolve_row(payload)
         if row is None:
-            title = payload.get("title") or "Download"
-            row = HistoryRow(self.history_scroll, str(payload.get("id") or title), title, self.font_small)
+            raw_title = payload.get("title") or "Download"
+            display_title = f"{raw_title}  ·  {fmt.upper()}" if fmt else raw_title
+            item_id = str(payload.get("id") or raw_title)
+            row = HistoryRow(self.history_scroll, item_id, display_title, self.font_small)
+            self._history_rows.append(row)
+            self._active_rows.append(row)
             if payload.get("id"):
-                self._history_by_id[str(payload["id"])] = row
-            self._history_by_title[title.strip().lower()] = row
-            if self.history_empty.winfo_ismapped():
-                self.history_empty.pack_forget()
+                self._active_by_id[str(payload["id"])] = row
+            self._active_by_title[raw_title.strip().lower()] = row
+            self._hide_history_empty()
+            self._scroll_history_to_bottom()
         if event == "progress":
             row.set_progress(float(payload.get("progress") or 0), payload.get("message") or "Baixando...")
         elif event == "done":
             row.set_done()
+            self._persist_row(row)
         elif event == "error":
             row.set_error(str(payload.get("error") or "Erro"))
+            self._persist_row(row)
 
     def _download_finished(self):
         self._set_busy(False)
-        seen = set()
-        for row in list(self._history_by_id.values()) + list(self._history_by_title.values()):
-            if id(row) in seen:
-                continue
-            seen.add(id(row))
+        for row in self._active_rows:
             if row.state == "downloading":
                 row.set_done()
+                self._persist_row(row)
+            elif row.state == "queued":
+                row.set_error("Indisponível / não baixado")
+                self._persist_row(row)
 
     def _make_downloader(self, link: str) -> Downloader:
         return Downloader(
@@ -601,17 +888,18 @@ class BaixarVideo:
             messagebox.showwarning("Atenção", "Por favor, insira o link do vídeo.")
             return
 
+        self._active_by_id = {}
+        self._active_by_title = {}
+        self._active_rows = []
         self._set_busy(True)
         downloader = self._make_downloader(link)
 
         def on_item(event, payload):
-            self.root.after(0, lambda e=event, p=dict(payload): self._history_event(e, p))
+            self.root.after(0, lambda e=event, p=dict(payload), f=fmt: self._history_event(e, p, f))
 
         def task():
             try:
                 items = downloader.list_items()
-                if not items:
-                    items = [{"id": "download", "title": "Download"}]
                 self.root.after(0, lambda it=items: self._queue_history(it, fmt))
                 if fmt == "mp4":
                     downloader.download_mp4(on_item=on_item)
@@ -626,9 +914,10 @@ class BaixarVideo:
 
     def _handle_download_error(self, error: Exception):
         self._set_busy(False)
-        for row in list(self._history_by_id.values()) + list(self._history_by_title.values()):
+        for row in self._active_rows:
             if row.state in ("queued", "downloading"):
                 row.set_error("Falha no download")
+                self._persist_row(row)
         message = str(error).strip() if error else ""
         if not message or message == "None":
             message = type(error).__name__ if error else "erro desconhecido"
@@ -644,10 +933,20 @@ class BaixarVideo:
         lowered = text.lower()
         return "youtube.com/" in lowered or "youtu.be/" in lowered
 
-    def _on_link_change(self, event=None):
+    def _on_link_change(self, event=None, delay: int = 450, from_paste: bool = False):
+        if from_paste:
+            self._paste_deadline = time.monotonic() + 0.15
+            self._pending_link = ""
+        else:
+            if time.monotonic() < self._paste_deadline:
+                return
+            current = self.link_entry.get().strip()
+            if current and current == self._pending_link:
+                return
+            self._pending_link = current
         self._info_job += 1
         job = self._info_job
-        self.root.after(700, lambda: self._maybe_fetch_info(job))
+        self.root.after(delay, lambda: self._maybe_fetch_info(job))
 
     def _maybe_fetch_info(self, job: int):
         if job != self._info_job or self._busy:
@@ -657,12 +956,60 @@ class BaixarVideo:
             return
         if link == self._last_info_link:
             return
+        self._pending_link = link
         self.fetch_info(link, job)
+
+    def _load_thumbnail_async(self, thumbnail_url: str, job: int, clear_on_fail: bool = True):
+        def worker():
+            if job != self._info_job:
+                return
+            try:
+                content = _fetch_bytes(thumbnail_url, timeout=15)
+                if job != self._info_job:
+                    return
+                img = Image.open(BytesIO(content))
+                preview = CTkImage(light_image=img, size=self._thumb_size)
+                self.root.after(0, lambda: self._set_thumbnail(preview, job))
+            except Exception:
+                if clear_on_fail:
+                    self.root.after(0, lambda: self._set_thumbnail(None, job))
+
+        self.run_in_thread(worker)
 
     def fetch_info(self, link: str, job: int):
         self._last_info_link = link
         self.thumbnail_label.configure(text="Buscando informações...")
         self.info_details.configure(text="Aguarde enquanto o vídeo é identificado.", text_color=COLORS["muted"])
+
+        thumb_lock = threading.Lock()
+        thumb_state = {"url": "", "full_ready": False}
+
+        def _quick_preview():
+            oembed = _fetch_oembed(link)
+            if not oembed or job != self._info_job:
+                return
+            title = oembed.get("title") or ""
+            author = oembed.get("author_name") or "Canal não encontrado"
+            thumb_url = oembed.get("thumbnail_url") or ""
+
+            def apply_quick():
+                if job != self._info_job:
+                    return
+                if title and self.thumbnail_label.cget("text") == "Buscando informações...":
+                    self.thumbnail_label.configure(text=title)
+                    self.info_details.configure(
+                        text=f"Carregando detalhes...\nCanal: {author}",
+                        text_color=COLORS["muted"],
+                    )
+
+            self.root.after(0, apply_quick)
+            if thumb_url:
+                with thumb_lock:
+                    should_load = not thumb_state["full_ready"] and not thumb_state["url"]
+                    if should_load:
+                        thumb_state["url"] = thumb_url
+                if should_load:
+                    self._load_thumbnail_async(thumb_url, job, clear_on_fail=False)
 
         def _downloadinfo():
             try:
@@ -694,28 +1041,30 @@ class BaixarVideo:
 
             self.root.after(0, apply_text)
 
-            if thumbnail:
-                try:
-                    response = requests.get(thumbnail, stream=True, timeout=15)
-                    if job != self._info_job:
-                        return
-                    if response.status_code == 200:
-                        img = Image.open(BytesIO(response.content))
-                        preview = CTkImage(light_image=img, size=self._thumb_size)
-                        self.root.after(0, lambda: self._set_thumbnail(preview, job))
-                    elif self.default_image:
-                        self.root.after(0, lambda: self._set_thumbnail(self.default_image, job))
-                except Exception:
-                    if self.default_image:
-                        self.root.after(0, lambda: self._set_thumbnail(self.default_image, job))
+            with thumb_lock:
+                thumb_state["full_ready"] = True
+                prev_url = thumb_state["url"]
+                if thumbnail:
+                    thumb_state["url"] = thumbnail
 
+            if thumbnail and thumbnail != prev_url:
+                self._load_thumbnail_async(thumbnail, job, clear_on_fail=True)
+            elif not thumbnail and not prev_url:
+                self.root.after(0, lambda: self._set_thumbnail(None, job))
+
+        if "list=" not in link.lower():
+            self.run_in_thread(_quick_preview)
         self.run_in_thread(_downloadinfo)
 
     def _set_thumbnail(self, image, job=None):
         if job is not None and job != self._info_job:
             return
-        self.thumbnail_image.configure(image=image, text="")
-        self.thumbnail_image.image = image
+        if image is None:
+            self.thumbnail_image.configure(image="", text="Cole um link para ver a prévia")
+            self.thumbnail_image.image = None
+        else:
+            self.thumbnail_image.configure(image=image, text="")
+            self.thumbnail_image.image = image
 
     def _handle_info_error(self, error: Exception, job: int, link: str):
         if job != self._info_job:
